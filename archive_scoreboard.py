@@ -273,8 +273,32 @@ class BrowserHTMLArchiver:
         and team pictures were retrieved.
         """
         def handle_route(route):
-            response: Response = route.fetch()
-            url = response.url
+            request = route.request
+            try:
+                # IMPORTANT: do NOT let route.fetch() follow redirects on its own.
+                # If it did, the redirected (e.g. http -> https, /contest/ ->
+                # /contest/public) content would be served back under the *original*
+                # URL, so the browser would keep believing it is on the old
+                # http:// URL while ``self.assets`` is keyed by the final https://
+                # URLs. Every later asset lookup (CSS, JS, ...) would then miss and
+                # the output would not be self-contained. Hand redirects to the
+                # browser instead so ``page.url`` and the asset keys stay in sync.
+                response: Response = route.fetch(max_redirects=0)
+            except Exception:
+                # Browser/context is closing or the request failed – let the
+                # browser handle it natively (and ignore errors during shutdown).
+                try:
+                    route.continue_()
+                except Exception:
+                    pass
+                return
+
+            if 300 <= response.status < 400 and response.headers.get("location"):
+                route.fulfill(response=response)
+                return
+
+            url = request.url
+            body = None
             try:
                 body = response.body()
                 ct = response.headers.get("content-type")
@@ -284,11 +308,14 @@ class BrowserHTMLArchiver:
                 self._log_asset(url, f"{mime} (Status: {response.status})")
             except Exception as exc:
                 print(f"⚠️ Could not store asset {url}: {exc}")
-            route.fulfill(
-                status=response.status,
-                headers=response.headers,
-                body=body,
-            )
+            if body is None:
+                route.fulfill(response=response)
+            else:
+                route.fulfill(
+                    status=response.status,
+                    headers=response.headers,
+                    body=body,
+                )
         page.route("**/*", handle_route)
 
     def _log_asset(self, url: str, info: str) -> None:
@@ -888,14 +915,42 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
         self._inject_offline_ajax_cache(soup, page_url)
         self._inline_problem_statements(soup, page_url)
 
+    @staticmethod
+    def _find_statement_links(soup: BeautifulSoup) -> list:
+        """Locate the problem-statement links from the page *structure*, not the URL.
+
+        The URL scheme differs between DOMjudge versions/contests
+        (/problems/12/statement, /problems/icpc26-A/statement, ...), so instead of
+        pattern-matching hrefs we rely on what DOMjudge itself marks up:
+
+        1. Every problem column header in the scoreboard is a
+           ``<th data-problem-id="...">`` and its ``<a>`` is the statement link.
+        2. Older versions without ``data-problem-id``: the links inside the
+           scoreboard's header row (``tr.scoreheader`` / ``thead``), where the only
+           links are the per-problem ones.
+        """
+        def usable(a) -> bool:
+            href = (a.get("href") or "").strip()
+            return bool(href) and not href.startswith(("#", "javascript:", "data:", "mailto:"))
+
+        links = []
+        for th in soup.find_all("th", attrs={"data-problem-id": True}):
+            links.extend(a for a in th.find_all("a", href=True) if usable(a))
+        if links:
+            return links
+
+        seen = set()
+        for header in soup.select("table.scoreboard tr.scoreheader, table.scoreboard thead"):
+            for a in header.find_all("a", href=True):
+                if usable(a) and id(a) not in seen:
+                    seen.add(id(a))
+                    links.append(a)
+        return links
+
     def _inline_problem_statements(self, soup: BeautifulSoup, page_url: str) -> None:
         """Find all problem statement links in the HTML and inline them as data URIs."""
-        statement_links = []
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            if re.search(r"/problems/\d+/statement", href):
-                statement_links.append(a)
-                
+        statement_links = self._find_statement_links(soup)
+
         if not statement_links:
             return
 
@@ -1163,96 +1218,143 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
         # Set up the offline search/filter logic
         self._setup_offline_filter(soup, page_url, ajax_cache)
 
-    def _setup_offline_filter(self, soup: BeautifulSoup, page_url: str, dynamic_team_pages: dict) -> None:
-        """Parse category/affiliation mappings for teams and inject the offline filter JS.
+    # ------------------------------------------------------------------
+    # Offline filter. Nothing here is hard-coded to particular filter names
+    # (category / affiliation / country ...), label texts or element ids: the
+    # filters are read from the page's own filter form and every filter is
+    # matched to the team data it belongs to by comparing values.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _norm_text(text: str) -> str:
+        """Collapse whitespace so texts from <option>, <td>, <li> compare equal."""
+        return " ".join((text or "").split())
+
+    @staticmethod
+    def _find_filter_form(soup: BeautifulSoup):
+        """The filter form is the <form> that holds the most <select> boxes."""
+        best, best_score = None, (0, 0)
+        for form in soup.find_all("form"):
+            selects = form.find_all("select")
+            score = (len(form.find_all("select", attrs={"multiple": True})), len(selects))
+            if score > best_score:
+                best, best_score = form, score
+        return best
+
+    def _read_filter_definitions(self, form) -> list:
+        """One entry per <select> in the form: its key, label and option text -> values."""
+        filters = []
+        for select in form.find_all("select"):
+            key = select.get("name") or select.get("id")
+            if not key:
+                continue
+            options: dict[str, list] = {}
+            for opt in select.find_all("option"):
+                val = opt.get("value")
+                text = self._norm_text(opt.get_text())
+                if val not in (None, "") and text:
+                    options.setdefault(text.casefold(), []).append(str(val))
+            if not options:
+                continue
+            label_tag = form.find("label", attrs={"for": select.get("id")}) if select.get("id") else None
+            label = self._norm_text(label_tag.get_text()) if label_tag else key
+            filters.append({"key": key, "label": label, "options": options})
+        return filters
+
+    def _parse_team_details(self, container) -> dict:
+        """{field label: [values]} from the label/value rows of a team detail table.
+
+        A cell holding a list (<ul><li>..) yields one value per item, so a team with
+        several categories is kept as several values instead of one glued string.
         """
-        category_options = {}
-        affiliation_options = {}
-        for select in soup.find_all("select"):
-            s_id = (select.get("id") or "").lower()
-            s_name = (select.get("name") or "").lower()
-            target_map = None
-            if "category" in s_id or "categor" in s_name or "category" in s_name:
-                target_map = category_options
-            elif "affil" in s_id or "affil" in s_name:
-                target_map = affiliation_options
-            
-            if target_map is not None:
-                for option in select.find_all("option"):
-                    val = option.get("value")
-                    text = option.get_text(strip=True)
-                    if val and text:
-                        target_map[text] = str(val)
-
-        team_filter_metadata = {}
-
-        def parse_modal_details(modal_soup):
-            cat_name = None
-            aff_name = None
-            for row in modal_soup.find_all("tr"):
-                th = row.find("th")
-                td = row.find("td")
-                if th and td:
-                    label = th.get_text(strip=True).lower()
-                    val = td.get_text(strip=True)
-                    if "category" in label or "類別" in label:
-                        cat_name = val
-                    elif "affiliation" in label or "機構" in label or "學校" in label:
-                        aff_name = val
-            return cat_name, aff_name
-
-        # 1. Extract from dynamically fetched team modal pages
-        for team_url, html_content in dynamic_team_pages.items():
-            if "/submissions-data/" in team_url:
+        details: dict[str, list] = {}
+        for tr in container.find_all("tr"):
+            th, td = tr.find("th"), tr.find("td")
+            if not (th and td):
                 continue
-            match = re.search(r"/team/(\d+)(?:[/?#]|$)", team_url)
-            if not match or not html_content or html_content.startswith("{"):
-                continue
-            team_id = match.group(1)
-            modal_soup = BeautifulSoup(html_content, "html.parser")
-            cat_name, aff_name = parse_modal_details(modal_soup)
-            
-            meta = {}
-            if cat_name and cat_name in category_options:
-                meta["category"] = category_options[cat_name]
-            if aff_name and aff_name in affiliation_options:
-                meta["affiliation"] = affiliation_options[aff_name]
-            if meta:
-                team_filter_metadata[team_id] = meta
+            items = [self._norm_text(li.get_text()) for li in td.find_all("li")]
+            if not items:
+                items = [self._norm_text(td.get_text())]
+            details[self._norm_text(th.get_text())] = [i for i in items if i]
+        return details
 
-        # 2. Extract from statically inlined modals in the main HTML
-        for modal in soup.find_all(id=lambda x: x and x.startswith("team-modal-")):
-            modal_id = modal.get("id")
-            team_id = modal_id.split("-")[-1]
-            cat_name, aff_name = parse_modal_details(modal)
-            
-            meta = {}
-            if cat_name and cat_name in category_options:
-                meta["category"] = category_options[cat_name]
-            if aff_name and aff_name in affiliation_options:
-                meta["affiliation"] = affiliation_options[aff_name]
-            if meta:
-                if team_id not in team_filter_metadata:
-                    team_filter_metadata[team_id] = {}
-                team_filter_metadata[team_id].update(meta)
+    def _setup_offline_filter(self, soup: BeautifulSoup, page_url: str, dynamic_team_pages: dict) -> None:
+        """Detect the page's filters, map teams to their filter values and inject the offline filter JS."""
+        form = self._find_filter_form(soup)
+        if form is None:
+            return
+        filters = self._read_filter_definitions(form)
+        if not filters:
+            return
 
-        # 3. Fallback extraction directly from scoreboard table rows
+        # --- gather what we know about every team --------------------------
+        team_details: dict[str, dict] = {}   # team id -> {field label: [values]} (from detail pages)
+        row_values: dict[str, list] = {}     # team id -> texts shown in the team's scoreboard cell
         for tr in soup.find_all("tr", attrs={"data-team-id": True}):
-            team_id = tr.get("data-team-id")
-            if not team_id:
-                continue
-            meta = team_filter_metadata.setdefault(team_id, {})
-            if "affiliation" not in meta:
-                univ_span = tr.find(class_="univ")
-                if univ_span:
-                    aff_text = univ_span.get_text(strip=True)
-                    if aff_text in affiliation_options:
-                        meta["affiliation"] = affiliation_options[aff_text]
+            team_id = tr["data-team-id"]
+            link = tr.find("a", attrs={"data-ajax-modal": True}, href=True)
+            detail_html = dynamic_team_pages.get(link["href"]) if link else None
+            if detail_html and not detail_html.lstrip().startswith("{"):
+                team_details[team_id] = self._parse_team_details(BeautifulSoup(detail_html, "html.parser"))
+            cell = link.find_parent("td") if link else None
+            row_values[team_id] = [self._norm_text(t) for t in (tr if cell is None else cell).stripped_strings]
+        # Older DOMjudge versions inline the detail modals in the main page
+        for modal in soup.find_all(id=lambda x: x and x.startswith("team-modal-")):
+            team_id = modal["id"].rsplit("-", 1)[-1]
+            team_details.setdefault(team_id, {}).update(self._parse_team_details(modal))
 
-        if team_filter_metadata or category_options or affiliation_options:
+        # --- match every filter to the team data it describes ----------------
+        field_labels = {lbl for details in team_details.values() for lbl in details}
+        team_filter_metadata: dict[str, dict] = {tid: {} for tid in set(row_values) | set(team_details)}
+        active_keys = []
+        for flt in filters:
+            options = flt["options"]
+
+            def option_values(texts):
+                found = []
+                for text in texts:
+                    for val in options.get(text.casefold(), []):
+                        if val not in found:
+                            found.append(val)
+                return found
+
+            # The detail-page field whose values overlap this filter's options the most
+            # (sorted: on a tie the same field must win on every run, not whichever
+            # a randomly-ordered set happens to yield first)
+            best_label, best_score = None, 0
+            for lbl in sorted(field_labels):
+                score = sum(
+                    1
+                    for details in team_details.values()
+                    for text in details.get(lbl, [])
+                    if text.casefold() in options
+                )
+                if score > best_score:
+                    best_label, best_score = lbl, score
+
+            matched = 0
+            for team_id, meta in team_filter_metadata.items():
+                details = team_details.get(team_id)
+                if best_label is not None and details is not None:
+                    values = option_values(details.get(best_label, []))
+                else:  # no detail page for this team: use what its scoreboard row shows
+                    values = option_values(row_values.get(team_id, []))
+                meta[flt["key"]] = values
+                matched += bool(values)
+
+            total = len(team_filter_metadata)
+            if matched == 0:
+                print(f"[W] Filter '{flt['label']}' ({flt['key']}): could not match it to any team data - it will be ignored offline.")
+                continue
+            source = f"detail field '{best_label}'" if best_label is not None else "scoreboard row text"
+            print(f"[V] Filter '{flt['label']}' ({flt['key']}): matched via {source} ({matched}/{total} teams)")
+            active_keys.append(flt["key"])
+
+        if filters and active_keys:
+            form["data-offline-filter"] = ""
             js = f"""
             (function() {{
                 const teamFilterMetadata = {json.dumps(team_filter_metadata)};
+                const offlineFilterKeys = {json.dumps(active_keys)};
                 
                 function updateScoreboardSummary() {{
                     const scoreboardTables = document.querySelectorAll("table.scoreboard");
@@ -1382,17 +1484,12 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
                 }}
 
                 function initOfflineFilter() {{
-                    const filterForm = document.querySelector(".filterbox")?.closest("form") || 
-                                       document.querySelector("form:has(.filterbox)") || 
-                                       document.querySelector(".filterbox") || 
-                                       document.querySelector("form");
+                    const filterForm = document.querySelector("form[data-offline-filter]");
                     if (!filterForm) return;
 
-                    const categorySelect = document.getElementById("scoreboard-filter-category") || 
-                                           document.querySelector("select[name*='categor']");
-                    const affiliationSelect = document.getElementById("scoreboard-filter-affil") || 
-                                              document.getElementById("scoreboard-filter-affiliation") || 
-                                              document.querySelector("select[name*='affil']");
+                    // Every <select> of the filter form; only those we could map to team data filter rows
+                    const allSelects = Array.from(filterForm.querySelectorAll("select"));
+                    const filterSelects = allSelects.filter(s => offlineFilterKeys.includes(s.name || s.id));
 
                     let lastClickedAction = "filter";
                     filterForm.querySelectorAll("input[type='submit'], button[type='submit']").forEach(btn => {{
@@ -1403,52 +1500,41 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
 
                     function applyFilter(isClear) {{
                         if (isClear) {{
-                            if (categorySelect) {{
-                                Array.from(categorySelect.options).forEach(o => o.selected = false);
-                            }}
-                            if (affiliationSelect) {{
-                                Array.from(affiliationSelect.options).forEach(o => o.selected = false);
-                            }}
+                            allSelects.forEach(sel => {{
+                                Array.from(sel.options).forEach(o => o.selected = false);
+                            }});
                         }}
 
-                        const selectedCategories = (categorySelect && !isClear)
-                            ? Array.from(categorySelect.selectedOptions).map(o => String(o.value))
-                            : [];
-                        const selectedAffiliations = (affiliationSelect && !isClear)
-                            ? Array.from(affiliationSelect.selectedOptions).map(o => String(o.value))
-                            : [];
+                        // A team is shown when, for every filter with a selection, it has any selected value
+                        const activeFilters = filterSelects
+                            .map(sel => ({{
+                                key: sel.name || sel.id,
+                                selected: Array.from(sel.selectedOptions).map(o => String(o.value))
+                            }}))
+                            .filter(f => f.selected.length > 0);
 
                         const rows = document.querySelectorAll("table.scoreboard tbody tr[data-team-id]");
                         rows.forEach(row => {{
-                            const teamId = row.getAttribute("data-team-id");
-                            const meta = teamFilterMetadata[teamId];
-
-                            let show = true;
-                            if (selectedCategories.length > 0) {{
-                                if (!meta || !selectedCategories.includes(String(meta.category))) {{
-                                    show = false;
-                                }}
-                            }}
-                            if (selectedAffiliations.length > 0) {{
-                                if (!meta || !selectedAffiliations.includes(String(meta.affiliation))) {{
-                                    show = false;
-                                }}
-                            }}
-
+                            const meta = teamFilterMetadata[row.getAttribute("data-team-id")] || {{}};
+                            const show = activeFilters.every(f =>
+                                (meta[f.key] || []).some(v => f.selected.includes(String(v)))
+                            );
                             row.style.display = show ? "" : "none";
                         }});
 
                         updateScoreboardSummary();
 
-                        // Close dropdown
-                        const dropdownToggle = document.getElementById("filter-toggle");
+                        // Close dropdown (the toggle is whatever the menu says labels it)
+                        const dropdownMenu = filterForm.closest(".dropdown-menu") || document.querySelector(".dropdown-menu.show");
+                        const toggleId = dropdownMenu && dropdownMenu.getAttribute("aria-labelledby");
+                        const dropdownToggle = (toggleId && document.getElementById(toggleId)) ||
+                            (dropdownMenu && dropdownMenu.parentElement && dropdownMenu.parentElement.querySelector("[data-bs-toggle='dropdown']"));
                         if (dropdownToggle && typeof bootstrap !== 'undefined' && bootstrap.Dropdown) {{
                             try {{
                                 const dropdown = bootstrap.Dropdown.getOrCreateInstance(dropdownToggle);
                                 dropdown.hide();
                             }} catch(e) {{}}
                         }}
-                        const dropdownMenu = filterForm.closest(".dropdown-menu") || document.querySelector(".dropdown-menu.show");
                         if (dropdownMenu) {{
                             dropdownMenu.classList.remove("show");
                         }}
