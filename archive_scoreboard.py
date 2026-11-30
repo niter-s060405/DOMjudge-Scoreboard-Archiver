@@ -3,13 +3,24 @@
 DOMjudge Scoreboard Archiver – Headless-Browser version (fixed)
 
 This version uses Playwright (Chromium) to render the page, captures all network
-responses, inlines assets, and adds extensive diagnostics to verify that all
-required resources (Bootstrap CSS, team images, CSS order) are captured before
-writing the final self-contained HTML.
+responses, inlines CSS / JS / small images, and adds extensive diagnostics to verify
+that all required resources (Bootstrap CSS, team images, CSS order) are captured.
+
+The result is a FOLDER (not a single file):
+
+    <name>/
+        <name>.html     the scoreboard (CSS, JS and small images inlined)
+        statements/     the problem statements, as separate files
+        images/         team pictures and logos shown in the team pop-ups
+
+Statements and team pictures are deliberately kept OUT of the HTML: together they are
+by far the biggest part of an archive, and git hosts reject files above ~100 MB.
+Keep the folder together - the HTML refers to these files by relative path.
 """
 
 import argparse
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -17,8 +28,9 @@ import re
 import sys
 import threading
 import time
+from email.message import Message
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 if sys.platform == "win32":
     try:
@@ -84,6 +96,14 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/120.0.0.0 Safari/537.36"
     )
+}
+
+
+# Names Windows refuses to use for files, whatever the extension
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
 }
 
 
@@ -249,7 +269,19 @@ class BrowserHTMLArchiver:
         max_retries: int = 3,
     ):
         self.start_url = start_url
-        self.output_path = output_path
+        # The output is a folder: <folder>/<folder name>.html plus the files that are
+        # deliberately NOT embedded in the HTML (problem statements, team pictures).
+        out = Path(output_path).expanduser()
+        if out.suffix.lower() in (".html", ".htm"):      # legacy "--output file.html"
+            out = out.with_suffix("")
+        name = out.resolve().name or "scoreboard"
+        self.output_dir = out
+        self.output_path = str(out)
+        self.html_path = out / f"{name}.html"
+        self.log_path = out.parent / f"{name}.diagnostics.log"   # next to the folder, not inside it
+        self._out_lock = threading.Lock()
+        self._out_written: dict[str, str] = {}   # relative path -> sha1 of what this run wrote there
+        self._out_by_url: dict[str, str] = {}    # source URL -> relative URL (download every file once)
         self.verify_ssl = verify_ssl
         self.assets: dict[str, tuple[bytes, str]] = {}
         # Track if Bootstrap JS is available at runtime
@@ -261,6 +293,60 @@ class BrowserHTMLArchiver:
         self.timeout = timeout
         self.retry_delay = retry_delay
         self.max_retries = max_retries
+
+    # ---------------------------------------------------------------------
+    # Files that live NEXT TO the HTML instead of inside it
+    # ---------------------------------------------------------------------
+    @staticmethod
+    def _safe_name(name: str, fallback: str = "file") -> str:
+        """A file/folder name that is valid on every OS and cannot escape its folder."""
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip(" .")
+        if not name:
+            return fallback
+        stem, ext = os.path.splitext(name)
+        if stem.upper() in _WINDOWS_RESERVED_NAMES:
+            stem = f"_{stem}"
+        return stem[:100] + ext[:12]
+
+    def _write_output_file(self, rel_path: str, content: bytes) -> str:
+        """Write *content* to ``<output folder>/<rel_path>``; return the URL to reference it by.
+
+        The returned URL is relative to the HTML file and percent-encoded. The file can
+        never end up outside the output folder. If this run already wrote a *different*
+        file to the same path, a short content hash is added to the name instead of
+        silently overwriting it.
+        """
+        digest = hashlib.sha1(content).hexdigest()
+        parts = [self._safe_name(p) for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".", "..")]
+        if not parts:
+            raise ValueError(f"empty output path: {rel_path!r}")
+        with self._out_lock:
+            rel = "/".join(parts)
+            previous = self._out_written.get(rel)
+            if previous is not None and previous != digest:
+                stem, ext = os.path.splitext(parts[-1])
+                parts[-1] = f"{stem}_{digest[:8]}{ext}"
+                rel = "/".join(parts)
+            if self._out_written.get(rel) != digest:
+                target = self.output_dir.joinpath(*parts)
+                if not target.resolve().is_relative_to(self.output_dir.resolve()):
+                    raise ValueError(f"refusing to write outside the output folder: {rel_path!r}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+                self._out_written[rel] = digest
+        return "/".join(quote(p) for p in parts)
+
+    def _print_output_summary(self) -> None:
+        counts: dict[str, int] = {}
+        size: dict[str, int] = {}
+        for rel in self._out_written:
+            top = rel.split("/")[0]
+            counts[top] = counts.get(top, 0) + 1
+            size[top] = size.get(top, 0) + (self.output_dir / rel).stat().st_size
+        print(f"[V] Output folder: {self.output_dir.resolve()}")
+        print(f"      {self.html_path.name}  ({self.html_path.stat().st_size / 1e6:.1f} MB)")
+        for top in sorted(counts):
+            print(f"      {top}/  ({counts[top]} files, {size[top] / 1e6:.1f} MB)")
 
     # ---------------------------------------------------------------------
     # Playwright helpers – capture every network response
@@ -323,14 +409,14 @@ class BrowserHTMLArchiver:
         """
         if not self.generate_diagnostics:
             return
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(f"CAPTURED|{url}|{info}\n")
 
     def _log_script_issue(self, url: str, issue: str) -> None:
         if not self.generate_diagnostics:
             return
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(f"SCRIPT_ISSUE|{url}|{issue}\n")
 
@@ -618,14 +704,14 @@ class BrowserHTMLArchiver:
     def _log_computed_styles(self, page) -> None:
         """Capture computed styles and write them to the diagnostics log under COMPUTED_STYLE."""
         data = self._get_computed_styles(page)
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             for key, entries in data.items():
                 f.write(f"COMPUTED_STYLE|{key}|{json.dumps(entries)}\n")
 
     def _compare_and_log_styles(self, live_data: dict, offline_data: dict) -> None:
         """Compare live and offline computed styles and write diffs to the diagnostics log."""
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             for key in set(live_data.keys()).union(offline_data.keys()):
                 live_entries = live_data.get(key, [])
@@ -720,7 +806,7 @@ class BrowserHTMLArchiver:
         Logs any missing resources to the diagnostics file.
         """
         url_pat = re.compile(r"url\((['\"]?)([^'\"]+)\1\)")
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             # check <style> tags (including those we generated)
             for style in soup.find_all('style'):
@@ -737,7 +823,7 @@ class BrowserHTMLArchiver:
         """Detect common icon resources (favicons, apple-touch-icons, medal images, Font Awesome) that are missing.
         Logs each missing URL to the diagnostics file.
         """
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             # Link icons (favicon, apple-touch-icon)
             for link in soup.find_all('link', href=True):
@@ -770,7 +856,7 @@ class BrowserHTMLArchiver:
 
     def _verify_modal(self, page) -> None:
         is_modal = page.evaluate("document.querySelector('.modal') !== null")
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(f"MODAL_DETECTED|{'YES' if is_modal else 'NO'}\n")
 
@@ -784,7 +870,7 @@ class BrowserHTMLArchiver:
         4. Whether the order of CSS ``<link>`` tags matches the order of the
            inlined ``<style>`` tags that will be inserted.
         """
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         with open(log_path, 'a', encoding='utf-8') as log:
             # 1. Bootstrap CSS detection
             bootstrap_urls = [url for url in self.assets if 'bootstrap.min.css' in url.lower()]
@@ -826,7 +912,7 @@ class BrowserHTMLArchiver:
     # ---------------------------------------------------------------------
     def archive(self) -> None:
         print(f"Launching headless Chromium to fetch: {self.start_url}")
-        log_path = Path(self.output_path).with_suffix('.diagnostics.log')
+        log_path = self.log_path
         if self.generate_diagnostics and log_path.exists():
             log_path.unlink()
         with sync_playwright() as p:
@@ -878,10 +964,12 @@ class BrowserHTMLArchiver:
         final_html = str(soup)
         if not final_html.lstrip().startswith("<!DOCTYPE"):
             final_html = "<!DOCTYPE html>\n" + final_html
-        out_path = Path(self.output_path)
+        out_path = self.html_path
         try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(final_html, encoding="utf-8")
-            print(f"[V] Inline HTML written to: {out_path.resolve()}")
+            print(f"[V] HTML written to: {out_path.resolve()}")
+            self._print_output_summary()
         except Exception as exc:
             print(f"[ERROR] Could not write output file: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -913,7 +1001,7 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
         for tag in soup.find_all(attrs={"data-ajax-refresh-target": True}):
             del tag["data-ajax-refresh-target"]
         self._inject_offline_ajax_cache(soup, page_url)
-        self._inline_problem_statements(soup, page_url)
+        self._save_problem_statements(soup, page_url)
 
     @staticmethod
     def _find_statement_links(soup: BeautifulSoup) -> list:
@@ -947,78 +1035,101 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
                     links.append(a)
         return links
 
-    def _inline_problem_statements(self, soup: BeautifulSoup, page_url: str) -> None:
-        """Find all problem statement links in the HTML and inline them as data URIs."""
-        statement_links = self._find_statement_links(soup)
+    def _download_image(self, session, abs_url: str, timeout: float) -> str:
+        """Download an image into ``<output>/images/`` (once per URL); return its relative URL."""
+        known = self._out_by_url.get(abs_url)
+        if known:
+            return known
+        r = session.get(abs_url, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"Status {r.status_code}")
+        path = unquote(urlparse(abs_url).path).lstrip("/")      # the ?v=... cache-buster is dropped
+        if not os.path.splitext(path)[1]:
+            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+            path += mimetypes.guess_extension(ctype) or ""
+        rel = self._write_output_file(f"images/{path}", r.content)
+        self._out_by_url[abs_url] = rel
+        return rel
 
+    def _statement_filename(self, a_tag, response, index: int, taken: set) -> str:
+        """File name for a statement: the one the server announces, else the problem id."""
+        msg = Message()
+        for header in ("content-type", "content-disposition"):
+            if response.headers.get(header):
+                msg[header] = response.headers[header]
+        name = msg.get_filename()                      # Content-Disposition filename= (or Content-Type name=)
+        if not name:
+            th = a_tag.find_parent("th")
+            name = (th.get("data-problem-id") if th else None) or f"problem-{index + 1}"
+        name = self._safe_name(os.path.basename(str(name).replace("\\", "/")), fallback=f"problem-{index + 1}")
+        if not os.path.splitext(name)[1]:
+            ctype = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+            name += mimetypes.guess_extension(ctype) or ".bin"
+        base, ext = os.path.splitext(name)
+        n = 2
+        while name.lower() in taken:                   # Windows/macOS file systems ignore case
+            name = f"{base}_{n}{ext}"
+            n += 1
+        taken.add(name.lower())
+        return name
+
+    def _save_problem_statements(self, soup: BeautifulSoup, page_url: str) -> None:
+        """Download every problem statement into ``<output>/statements/`` and link to it.
+
+        The statements are deliberately NOT embedded in the HTML: they stay separate files,
+        so the HTML stays small and each statement opens straight from the folder.
+        """
+        statement_links = self._find_statement_links(soup)
         if not statement_links:
             return
 
-        # Inject the javascript helper to handle base64-to-blob-URL rendering
-        helper_script = soup.new_tag("script")
-        helper_script.string = """
-        function openOfflineBlob(base64, mimeType) {
-            try {
-                const bin = atob(base64);
-                const len = bin.length;
-                const bytes = new Uint8Array(len);
-                for (let i = 0; i < len; i++) {
-                    bytes[i] = bin.charCodeAt(i);
-                }
-                const blob = new Blob([bytes], {type: mimeType});
-                const url = URL.createObjectURL(blob);
-                window.open(url, '_blank');
-            } catch (e) {
-                console.error("Failed to open offline document:", e);
-                alert("Failed to open document offline.");
-            }
-        }
-        """
-        if soup.body:
-            soup.body.append(helper_script)
-        else:
-            soup.append(helper_script)
+        by_url: dict[str, list] = {}                    # the same statement may be linked more than once
+        for a in statement_links:
+            by_url.setdefault(urljoin(page_url, a["href"]), []).append(a)
 
-        if statement_links:
-            max_workers = min(getattr(self, "concurrency", 16), len(statement_links))
-            rate_info = f", rate_limit={self.rate_limit} req/s" if getattr(self, "rate_limit", None) else ""
-            print(f"Found {len(statement_links)} problem statement link(s) to inline (concurrency={max_workers}{rate_info}).")
-            session = create_session(
-                max_workers,
-                self.verify_ssl,
-                getattr(self, "rate_limiter", None),
-                timeout=getattr(self, "timeout", 10.0),
-                retry_delay=getattr(self, "retry_delay", 30.0),
-                max_retries=getattr(self, "max_retries", 3),
-            )
+        max_workers = min(getattr(self, "concurrency", 16), len(by_url))
+        rate_info = f", rate_limit={self.rate_limit} req/s" if getattr(self, "rate_limit", None) else ""
+        print(f"Found {len(statement_links)} problem statement link(s) to save (concurrency={max_workers}{rate_info}).")
+        session = create_session(
+            max_workers,
+            self.verify_ssl,
+            getattr(self, "rate_limiter", None),
+            timeout=getattr(self, "timeout", 10.0),
+            retry_delay=getattr(self, "retry_delay", 30.0),
+            max_retries=getattr(self, "max_retries", 3),
+        )
 
-            def fetch_statement(a_tag):
-                href = a_tag["href"]
-                abs_url = urljoin(page_url, href)
-                try:
-                    r = session.get(abs_url, timeout=getattr(self, "timeout", 10.0))
-                    if r.status_code == 200:
-                        content_type = r.headers.get("content-type", "application/pdf").split(";")[0].strip()
-                        encoded = base64.b64encode(r.content).decode("utf-8")
-                        return a_tag, abs_url, encoded, content_type, None
-                    else:
-                        return a_tag, abs_url, None, None, f"Status {r.status_code}"
-                except Exception as e:
-                    return a_tag, abs_url, None, None, str(e)
+        def fetch_statement(abs_url):
+            try:
+                r = session.get(abs_url, timeout=getattr(self, "timeout", 10.0))
+                if r.status_code == 200:
+                    return abs_url, r, None
+                return abs_url, None, f"Status {r.status_code}"
+            except Exception as e:
+                return abs_url, None, str(e)
 
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {executor.submit(fetch_statement, a): a for a in statement_links}
-                with tqdm(total=len(statement_links), desc="Inlining problem statements", unit="doc") as pbar:
-                    for fut in as_completed(futures):
-                        a_tag, abs_url, encoded, content_type, err = fut.result()
-                        if encoded:
-                            a_tag["href"] = "javascript:void(0)"
-                            a_tag["onclick"] = f"openOfflineBlob('{encoded}', '{content_type}'); return false;"
-                            a_tag["target"] = "_blank"
-                            tqdm.write(f"[V] Inlined statement for {abs_url} ({content_type})")
-                        else:
-                            tqdm.write(f"[W] Failed to download statement from {abs_url}: {err}")
-                        pbar.update(1)
+        fetched = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(fetch_statement, u) for u in by_url]
+            with tqdm(total=len(by_url), desc="Downloading problem statements", unit="doc") as pbar:
+                for fut in as_completed(futures):
+                    abs_url, resp, err = fut.result()
+                    fetched[abs_url] = (resp, err)
+                    pbar.update(1)
+
+        # Write in page order so the file names are the same on every run
+        taken: set = set()
+        for index, (abs_url, anchors) in enumerate(by_url.items()):
+            resp, err = fetched[abs_url]
+            if resp is None:
+                tqdm.write(f"[W] Failed to download statement from {abs_url}: {err}")
+                continue
+            name = self._statement_filename(anchors[0], resp, index, taken)
+            rel = self._write_output_file(f"statements/{name}", resp.content)
+            for a in anchors:
+                a["href"] = rel
+                a["target"] = "_blank"
+            tqdm.write(f"[V] Saved statement {rel}  <-  {abs_url}")
 
     def _inject_offline_ajax_cache(self, soup: BeautifulSoup, page_url: str) -> None:
         """Prefetch all submission JSON data and team modal pages,
@@ -1090,17 +1201,11 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
                                 continue
                             abs_img_url = urljoin(abs_url, img_src)
                             try:
-                                r_img = session.get(abs_img_url, timeout=cur_timeout)
-                                if r_img.status_code == 200:
-                                    mime, _ = mimetypes.guess_type(abs_img_url)
-                                    if not mime:
-                                        mime = "image/jpeg"
-                                    img_data = base64.b64encode(r_img.content).decode("utf-8")
-                                    img_tag["src"] = f"data:{mime};base64,{img_data}"
-                                else:
-                                    tqdm.write(f"⚠️ Failed to fetch modal image {abs_img_url}: Status {r_img.status_code}")
+                                # Saved as a file next to the HTML, NOT embedded: the team
+                                # pictures are the bulk of an archive's size.
+                                img_tag["src"] = self._download_image(session, abs_img_url, cur_timeout)
                             except Exception as exc:
-                                tqdm.write(f"⚠️ Error fetching modal image {abs_img_url}: {exc}")
+                                tqdm.write(f"⚠️ Failed to save modal image {abs_img_url}: {exc}")
                         # Extract only the main modal div (or root div) to avoid leading/trailing whitespace text nodes
                         modal_div = modal_soup.find("div", class_="modal") or modal_soup.find("div")
                         if modal_div:
@@ -1126,7 +1231,9 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
         if not ajax_cache:
             return
             
-        js_literal = json.dumps(ajax_cache).replace("</script", "<\\/script").replace("</SCRIPT", "<\\/SCRIPT")
+        # Sorted: the downloads finish in a different order every run, and the output is
+        # meant to be committed - identical data must give an identical file.
+        js_literal = json.dumps(dict(sorted(ajax_cache.items()))).replace("</script", "<\\/script").replace("</SCRIPT", "<\\/SCRIPT")
         js = f"""
         (function() {{
             const cache = {js_literal};
@@ -1304,7 +1411,8 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
 
         # --- match every filter to the team data it describes ----------------
         field_labels = {lbl for details in team_details.values() for lbl in details}
-        team_filter_metadata: dict[str, dict] = {tid: {} for tid in set(row_values) | set(team_details)}
+        # (scoreboard order, not set order: a set's order differs from run to run)
+        team_filter_metadata: dict[str, dict] = {tid: {} for tid in dict.fromkeys([*row_values, *team_details])}
         active_keys = []
         for flt in filters:
             options = flt["options"]
@@ -1585,12 +1693,18 @@ class DOMjudgeScoreboardArchiver(BrowserHTMLArchiver):
 # ---------------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Archive a DOMjudge scoreboard using a headless browser, producing a single fully-inlined HTML file."
+        description=(
+            "Archive a DOMjudge scoreboard using a headless browser. The result is a folder holding the "
+            "scoreboard HTML (CSS/JS inlined) plus the problem statements and team pictures as separate files."
+        )
     )
     parser.add_argument("--url", required=True, help="Scoreboard URL (e.g. https://taichung2025.icpc.tw/)")
     parser.add_argument(
         "--output",
-        help="Path for the generated HTML file. Defaults to <domain>_scoreboard.html",
+        help=(
+            "Output FOLDER. The HTML inside is named after the folder (<folder>/<folder>.html). "
+            "Defaults to <domain>_scoreboard"
+        ),
     )
     parser.add_argument(
         "--insecure",
@@ -1640,7 +1754,7 @@ def main() -> None:
         parsed = urlparse(args.url)
         domain = parsed.netloc or "scoreboard"
         safe = re.sub(r"[^\w\.-]", "_", domain)
-        args.output = f"{safe}_scoreboard.html"
+        args.output = f"{safe}_scoreboard"
 
     archiver = DOMjudgeScoreboardArchiver(
         args.url,
