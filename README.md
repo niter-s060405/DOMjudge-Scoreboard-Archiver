@@ -14,3 +14,5 @@ A collection of DOMjudge scoreboards.
 [TOPC 2026](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/TOPC-2026.html)
 
 [2026 NCU NCPC Preliminary](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/NCU-NCPC-Preliminary-2026.html)
+
+[The 2026 ICPC Asia Jakarta Regional Contest](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/Jakarta-2026/Jakarta-2026.html)
