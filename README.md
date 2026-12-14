@@ -16,3 +16,5 @@ A collection of DOMjudge scoreboards.
 [2026 NCU NCPC Preliminary](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/NCU-NCPC-Preliminary-2026.html)
 
 [The 2026 ICPC Asia Jakarta Regional Contest](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/Jakarta-2026/Jakarta-2026.html)
+
+[The 2026 ICPC Asia Yunlin Regional Contest](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/Yunlin-2026.html) ([frozen](https://niter-s060405.github.io/DOMjudge-Scoreboard-Archiver/Yunlin-2026-frozen.html))
